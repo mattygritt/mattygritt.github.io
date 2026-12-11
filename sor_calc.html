@@ -220,6 +220,7 @@
 .sor .badge.pend{background:var(--soft);color:var(--ptext)}
 .sor .cut{color:var(--cut);font-weight:700}
 .sor .tag{display:block;font-size:.72rem;font-weight:400;color:var(--muted)}
+.sor .tag.recoup{color:var(--ok);font-weight:700}
 .sor .cellpaid{color:var(--muted)}
 .sor .cellproj{font-weight:700}
 .sor ul.notes{margin:14px 0 0;padding-left:20px}
@@ -323,8 +324,8 @@
       <label for="method">Disbursement method
         <span class="hint">How remaining loan money is split across terms.</span>
         <select id="method">
+          <option value="prop" selected>Proportional (credit-weighted)</option>
           <option value="equal">Equal disbursements</option>
-          <option value="prop">Proportional (credit-weighted)</option>
         </select>
       </label>
     </div>
@@ -575,15 +576,27 @@
           } else free.push(i);
         } else free.push(i);
       });
+      var shares = planSplit(A[type], n);          // each term's standard (full-time) share of the annual loan
       var R = Math.max(0, reduced - fixed);
       var eligible = free.filter(function (i) { return hours[i] > 0 && hours[i] >= HT; });
-      var d = dist(R, eligible.map(function (i) { return { i: i, h: hours[i] }; }), method);
-      var given = 0;
-      free.forEach(function (i) {
-        var a = d[i] || 0; given += a;
-        amts[i] = { amt: a, kind: terms[i].disb ? 'disbursed' : 'pending', auto: terms[i].disb, inelig: eligible.indexOf(i) < 0 };
-      });
-      res.per[type] = { reduced: reduced, fixed: fixed, remaining: R, unalloc: R - given, amts: amts };
+      var left = eligible.length, bank = 0;        // bank = unused earlier-term funds a later term may recoup
+      for (var i = 0; i < n; i++) {
+        if (amts[i]) { bank = Math.max(0, bank + shares[i] - amts[i].amt); continue; }   // term already paid
+        var isElig = eligible.indexOf(i) >= 0, a = 0, capped = false, cap = shares[i] + bank;
+        if (isElig) {
+          var want;
+          if (left === 1) want = R;                                                      // last eligible term takes what is left
+          else if (method === 'prop') want = Math.round(shares[i] * hours[i] / FT);     // credit-weighted
+          else want = Math.round(R / left);                                              // equal split
+          a = Math.max(0, Math.min(want, cap, R));
+          capped = cap < Math.min(want, R);
+          left--; R -= a;
+        }
+        amts[i] = { amt: a, kind: terms[i].disb ? 'disbursed' : 'pending', auto: terms[i].disb, inelig: !isElig,
+                    recouped: Math.max(0, a - shares[i]), capped: capped };
+        bank = Math.max(0, bank + shares[i] - a);
+      }
+      res.per[type] = { reduced: reduced, fixed: fixed, remaining: Math.max(0, reduced - fixed), unalloc: R, amts: amts, shares: shares };
     });
     return res;
   }
@@ -651,7 +664,8 @@
         if (a.kind === 'disbursed') {
           h += '<td class="cellpaid">' + money(a.amt) + '<span class="tag">paid' + (a.auto ? ' (calculated)' : '') + '</span></td>';
         } else {
-          h += '<td class="cellproj">' + money(a.amt) + (a.inelig ? '<span class="tag">below half-time</span>' : '') + '</td>';
+          h += '<td class="cellproj">' + money(a.amt) + (a.inelig ? '<span class="tag">below half-time</span>' : '') +
+            (a.recouped > 0 ? '<span class="tag recoup">includes ' + money(a.recouped) + ' recouped</span>' : '') + '</td>';
         }
       });
       revAll += rowTotal;
@@ -691,7 +705,26 @@
         }
       });
       if (per.unalloc > 0) {
-        notes.push(typeName[t] + ': ' + money(per.unalloc) + ' of remaining eligibility could not be placed because no pending term is half-time or more.');
+        notes.push(typeName[t] + ': ' + money(per.unalloc) + ' of the reduced annual limit is not available because the remaining term(s) are capped at their standard share or are below half-time.');
+      }
+    });
+    var share1 = Math.round(1000 / n) / 10;
+    terms.forEach(function (t, i) {
+      var rec = 0, capd = false;
+      types.forEach(function (ty) {
+        var a = p2.per[ty].amts[i];
+        if (a && a.kind === 'pending') { rec += a.recouped || 0; if (a.capped) capd = true; }
+      });
+      if (rec > 0) {
+        var src = [];
+        for (var j = 0; j < i; j++) {
+          var short = false;
+          types.forEach(function (ty) { var pj = p2.per[ty]; if (pj.amts[j].amt < pj.shares[j]) short = true; });
+          if (short) src.push(NAMES[j] + (terms[j].disb ? ' (paid less than its standard share)' : ' (' + hrs(p2.hours[j]) + ' of ' + hrs(FT) + ' hours)'));
+        }
+        notes.push(t.name + ' is above its standard ' + share1 + '% share of the annual loan because the student is recouping funds not received earlier in the year: ' + src.join(', ') + '. Recouping is the only way a term can exceed ' + share1 + '%.');
+      } else if (capd) {
+        notes.push(t.name + ' is limited to its standard ' + share1 + '% share of the annual loan. A term can only exceed that when the student is recouping funds not received in an earlier term.');
       }
     });
     notes = notes.filter(function (x) { return !/ below half-time$/.test(x); });
@@ -712,7 +745,7 @@
   /* ---------- reset ---------- */
   function reset() {
     $('sub').value = 3500; $('unsub').value = 2000; $('ft').value = 12; $('ht').value = 6;
-    $('method').value = 'equal'; $('summer').checked = false;
+    $('method').value = 'prop'; $('summer').checked = false;
     for (var i = 0; i < 3; i++) {
       $('st' + i).checked = false;
       $('h' + i).value = i < 2 ? 12 : '';

@@ -197,11 +197,15 @@
 .sor .term .note{font-size:.8rem;color:var(--muted)}
 .sor .meterwrap{margin:2px 0 14px}
 .sor .meter{height:12px;border-radius:6px;background:var(--soft);overflow:hidden;margin-top:6px}
-.sor .meter .fill{height:100%;background:var(--primary);width:0;transition:width .25s}
+.sor .meter .fill{height:100%;background:linear-gradient(90deg,#d93025 0%,#f4b400 50%,#1e8e3e 100%);background-repeat:no-repeat;width:0;transition:width .25s}
 @media (prefers-reduced-motion: reduce){.sor .meter .fill{transition:none}
 }
 .sor .meterlabel{display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;font-size:.92rem}
 .sor .meterlabel strong{font-size:1.05rem}
+.sor .how{margin-top:14px;padding:12px 14px;border-left:4px solid var(--primary);background:var(--soft);border-radius:6px;font-size:.92rem}
+.sor .how h3{margin:0 0 6px;font-size:.95rem}
+.sor .how ol{margin:0;padding-left:20px}
+.sor .how li{margin:4px 0}
 .sor .stats{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));margin-bottom:14px}
 .sor .stat{background:var(--soft);border-radius:8px;padding:10px 12px}
 .sor .stat .k{font-size:.78rem;color:var(--muted)}
@@ -315,6 +319,7 @@
       <summary>Hours and disbursement settings</summary>
     <div class="grid" style="margin-top:12px">
       <label for="ft">Full-time hours per term
+        <span class="hint">This can vary for Undergrad VS Graduate Programs.</span>
         <input type="number" id="ft" min="1" step="0.5" inputmode="decimal" value="12">
       </label>
       <label for="ht">Half-time hours per term
@@ -354,6 +359,7 @@
     </div>
     <div class="stats" id="stats"></div>
     <div class="scroll"><table class="matrix" id="matrix"></table></div>
+    <div class="how" id="how" aria-live="polite"></div>
     <ul class="notes" id="notes"></ul>
     <div class="row"><button type="button" class="ghost" id="reset">Reset calculator</button></div>
   </section>
@@ -556,10 +562,14 @@
   function runPass(terms, mode, A, FT, HT, method, auto) {
     var n = terms.length;
     var hours = terms.map(function (t) { return t.disb ? (mode === 'atDisb' ? t.D : t.C) : t.H; });
-    var total = hours.reduce(function (s, h) { return s + h; }, 0);
+    // A term below half-time is not loan eligible and is not subject to SOR, so its hours are not counted
+    // and it can never create funds to recoup. For a disbursed term, eligibility is judged at disbursement.
+    var eligT = terms.map(function (t) { var h0 = t.disb ? t.D : t.H; return h0 > 0 && h0 >= HT; });
+    var counted = hours.map(function (h, i) { return eligT[i] ? h : 0; });
+    var total = counted.reduce(function (s, h) { return s + h; }, 0);
     var raw = FT * n > 0 ? total / (FT * n) : 0;
     var pct = Math.min(100, Math.round(raw * 100 + 1e-9));
-    var res = { pct: pct, hours: hours, total: total, per: {} };
+    var res = { pct: pct, raw: raw, hours: hours, counted: counted, eligT: eligT, total: total, per: {} };
 
     ['sub', 'unsub'].forEach(function (type) {
       var key = type === 'sub' ? 'sp' : 'up';
@@ -578,23 +588,26 @@
       });
       var shares = planSplit(A[type], n);          // each term's standard (full-time) share of the annual loan
       var R = Math.max(0, reduced - fixed);
-      var eligible = free.filter(function (i) { return hours[i] > 0 && hours[i] >= HT; });
-      var left = eligible.length, bank = 0;        // bank = unused earlier-term funds a later term may recoup
+      var eligible = free.filter(function (i) { return eligT[i]; });
+      var left = eligible.length, bank = 0;        // bank = unused funds from earlier eligible terms that a later term may recoup
       for (var i = 0; i < n; i++) {
-        if (amts[i]) { bank = Math.max(0, bank + shares[i] - amts[i].amt); continue; }   // term already paid
+        if (amts[i]) {                              // term already paid
+          if (eligT[i]) bank = Math.max(0, bank + shares[i] - amts[i].amt);
+          continue;
+        }
         var isElig = eligible.indexOf(i) >= 0, a = 0, capped = false, cap = shares[i] + bank;
+        var Rb = R, leftB = left, want = 0, how = '';
         if (isElig) {
-          var want;
-          if (left === 1) want = R;                                                      // last eligible term takes what is left
-          else if (method === 'prop') want = Math.round(shares[i] * hours[i] / FT);     // credit-weighted
-          else want = Math.round(R / left);                                              // equal split
+          if (left === 1) { want = R; how = 'last'; }                                          // last eligible term takes what is left
+          else if (method === 'prop') { want = Math.round(shares[i] * hours[i] / FT); how = 'prop'; }   // credit-weighted
+          else { want = Math.round(R / left); how = 'equal'; }                                  // equal split
           a = Math.max(0, Math.min(want, cap, R));
           capped = cap < Math.min(want, R);
           left--; R -= a;
         }
         amts[i] = { amt: a, kind: terms[i].disb ? 'disbursed' : 'pending', auto: terms[i].disb, inelig: !isElig,
-                    recouped: Math.max(0, a - shares[i]), capped: capped };
-        bank = Math.max(0, bank + shares[i] - a);
+                    recouped: Math.max(0, a - shares[i]), capped: capped, want: want, cap: cap, bankIn: bank, Rb: Rb, leftN: leftB, how: how };
+        if (isElig) bank = Math.max(0, bank + shares[i] - a);   // a term below half-time adds nothing to recoup
       }
       res.per[type] = { reduced: reduced, fixed: fixed, remaining: Math.max(0, reduced - fixed), unalloc: R, amts: amts, shares: shares };
     });
@@ -614,10 +627,12 @@
     var p2 = runPass(terms, 'current', A, FT, HT, method, p1);
     var types = ['sub', 'unsub'], typeName = { sub: 'Direct Subsidized', unsub: 'Direct Unsubsidized' };
     var plan = { sub: planSplit(A.sub, n), unsub: planSplit(A.unsub, n) };
+    var share1x = Math.round(1000 / n) / 10;
 
     // meter
     $('pctText').textContent = p2.pct + '%';
     $('pctFill').style.width = p2.pct + '%';
+    $('pctFill').style.backgroundSize = (p2.pct > 0 ? 10000 / p2.pct : 100) + '% 100%';
 
     // stats
     var reducedTotal = p2.per.sub.reduced + p2.per.unsub.reduced;
@@ -644,9 +659,10 @@
     terms.forEach(function (t, i) {
       var c = hrs(p2.hours[i]);
       if (t.disb && t.C < t.D) c += '<span class="tag">was ' + hrs(t.D) + ' at disbursement</span>';
+      if (!p2.eligT[i]) c += '<span class="tag">below half-time, not counted</span>';
       h += '<td>' + c + '</td>';
     });
-    h += '<td>' + hrs(p2.total) + ' of ' + hrs(FT * n) + '</td></tr>';
+    h += '<td>' + hrs(p2.total) + ' counted of ' + hrs(FT * n) + '</td></tr>';
 
     // full-time plan totals (not displayed; used for the "Change vs. full-time plan" row)
     var planTerm = [], planAll = 0;
@@ -681,6 +697,50 @@
     h += '<td>' + diff(revAll - planAll) + '</td></tr>';
     h += '</tbody>';
     $('matrix').innerHTML = h;
+
+    // how this was calculated
+    (function () {
+      var fullTot = A.sub + A.unsub, L = [];
+      var cnt = terms.map(function (t, i) { return hrs(p2.counted[i]); }).join(' + ');
+      var s1 = 'Hours counted: ' + cnt + ' = ' + hrs(p2.total) + ' of ' + hrs(FT * n) + ' full-time hours = ' + p2.pct + '%' +
+        (p2.raw > 1 ? ' (enrollment above full-time is capped at 100%)' : '') + '.';
+      terms.forEach(function (t, i) {
+        if (!p2.eligT[i]) s1 += ' ' + t.name + ' (' + hrs(t.disb ? t.D : t.H) + ' hrs) is below half-time, so it is not loan eligible, is not subject to SOR, and its hours are not counted.';
+      });
+      s1 += ' Reduced annual limit = ' + money(fullTot) + ' \u00d7 ' + p2.pct + '% = ' + money(reducedTotal) + '.';
+      L.push(s1);
+      var remain = Math.max(0, reducedTotal - paidTotal);
+      L.push(paidTotal > 0
+        ? 'Already paid: ' + money(paidTotal) + '. Still available to disburse: ' + money(remain) + '.'
+        : 'Nothing has been disbursed yet, so the whole reduced limit is still available.');
+      L.push('Each term is capped at its standard share of the annual loan (' + share1x + '%) unless the student is recouping unused funds from an earlier term that was at least half-time. Method: ' +
+        (method === 'prop' ? 'Proportional (credit-weighted).' : 'Equal disbursements.'));
+      terms.forEach(function (t, i) {
+        var a0 = p2.per.sub.amts[i], a1 = p2.per.unsub.amts[i];
+        function tot(k) { return (a0[k] || 0) + (a1[k] || 0); }
+        var line = t.name + ': ';
+        if (a0.how === undefined && !a0.inelig) {
+          line += 'already paid ' + money(tot('amt')) + (a0.auto || a1.auto ? ' (calculated from ' + hrs(t.D) + ' hours at disbursement)' : ' (amount entered)') + '; the paid amount is kept.';
+        } else if (a0.inelig) {
+          line += 'not loan eligible, so $0.';
+        } else {
+          var share = p2.per.sub.shares[i] + p2.per.unsub.shares[i], want = tot('want'), cap = tot('cap'), Rb = tot('Rb'), amt = tot('amt'), bank = cap - share;
+          if (a0.how === 'last') line += 'takes the remaining reduced limit (' + money(Rb) + ')';
+          else if (a0.how === 'prop') line += hrs(p2.hours[i]) + ' of ' + hrs(FT) + ' hours \u00d7 standard share ' + money(share) + ' = ' + money(want);
+          else line += 'remaining ' + money(Rb) + ' \u00f7 ' + a0.leftN + ' term(s) = ' + money(want);
+          if (want > cap) line += bank > 0
+            ? '; limited to ' + money(cap) + ' (standard share ' + money(share) + ' + ' + money(bank) + ' recouped from earlier terms)'
+            : '; limited to its standard share of ' + money(share);
+          else if (amt < want) line += '; limited to the remaining reduced limit (' + money(Rb) + ')';
+          else if (amt > share) line += '; includes ' + money(amt - share) + ' recouped from earlier terms';
+          line += ' \u2192 ' + money(amt) + '.';
+        }
+        L.push(line);
+      });
+      var unal = p2.per.sub.unalloc + p2.per.unsub.unalloc;
+      if (unal > 0) L.push('Result: ' + money(unal) + ' of the reduced annual limit goes unused this year, because no remaining eligible term can go above its standard share unless it is recouping funds from an earlier eligible term.');
+      $('how').innerHTML = '<h3>How this was calculated</h3><ol>' + L.map(function (x) { return '<li>' + x + '</li>'; }).join('') + '</ol>';
+    })();
 
     // notes
     var notes = [], warns = [];
